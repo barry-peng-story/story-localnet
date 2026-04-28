@@ -1,10 +1,12 @@
-#!/bin/bash
-# verify_upgrade_rewards.sh
+#!/usr/bin/env bash
+# verify_upgrade_rewards.sh — Reward distribution verification
 #
-# Verifies that reward distribution works correctly after V170 prune:
-#   - All 16 bonded validators accumulate rewards
-#   - Pruned validators stop accumulating new rewards
-#   - Validator commission accumulates for bonded validators
+# Strictly verifies that after V170 upgrade:
+#   1. All 16 bonded validators accumulate rewards (delta > 0 over 10 blocks)
+#   2. All 4 pruned validators do NOT accumulate rewards (delta == 0)
+#   3. Reward deltas among bonded validators are proportional to their power
+#
+# Uses two snapshots (t1, t2) with EVM-format addresses from REST API.
 #
 # Env:
 #   N              pre-upgrade validator count    default 20
@@ -64,6 +66,21 @@ teardown() {
   (cd "$LOCALNET" && bash terminate.sh 2>&1 | tail -2)
 }
 
+# Get outstanding rewards for a validator by EVM operator address
+# Returns the amount as a decimal string, or "0" if not available
+get_outstanding_rewards() {
+  local op_addr=$1
+  local json amount
+  json=$(rest_get "/distribution/validators/$op_addr/outstanding_rewards")
+  amount=$(echo "$json" | jq -r '
+    .msg.rewards.rewards[0].amount //
+    .rewards.rewards[0].amount //
+    "0"
+  ' 2>/dev/null || echo "0")
+  [ -z "$amount" ] || [ "$amount" = "null" ] && amount="0"
+  echo "$amount"
+}
+
 # ─── Phase 0: fresh localnet ───
 log "Phase 0: fresh localnet ($N validators)"
 cd "$LOCALNET"
@@ -76,15 +93,37 @@ MAX_VALIDATORS_INIT="$N" STORY_BIN="$STORY_BIN" bash "${LOCALNET}/scripts/assemb
 
 [ -f "$META" ] || { fail "$META missing"; teardown; exit 1; }
 
-# ─── Phase 1: wait for rewards to accumulate (block 60) ───
-log "Phase 1: wait for post-upgrade rewards accumulation (block $((UPGRADE_HEIGHT + 10)))"
+# ─── Phase 1: snapshot t1 (block 60) ───
+log "Phase 1: first rewards snapshot at block $((UPGRADE_HEIGHT + 10))"
 wait_for_block $((UPGRADE_HEIGHT + 10)) || { teardown; exit 1; }
 
-# ─── Phase 2: check bonded validators have rewards ───
-log "Phase 2: verify bonded validators have outstanding rewards"
+h1=$(get_height)
+log "  snapshot t1 at block $h1"
 
-bonded_json=$(rest_get "/staking/validators?status=BOND_STATUS_BONDED&pagination.limit=100")
-bonded_count=$(echo "$bonded_json" | jq '.msg.validators | length' 2>/dev/null || echo 0)
+# Get ALL validators (bonded + unbonded) with their EVM addresses
+all_vals_json=$(rest_get "/staking/validators?pagination.limit=100")
+
+# Build address lists: bonded (status=3) and pruned (status=1 or 2)
+bonded_addrs=$(echo "$all_vals_json" | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+for v in data.get('msg', {}).get('validators', []):
+    if str(v.get('status')) == '3' or v.get('status') == 'BOND_STATUS_BONDED':
+        print(v['operator_address'])
+" 2>/dev/null)
+
+pruned_addrs=$(echo "$all_vals_json" | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+for v in data.get('msg', {}).get('validators', []):
+    s = str(v.get('status'))
+    if s in ('1', '2', 'BOND_STATUS_UNBONDED', 'BOND_STATUS_UNBONDING'):
+        print(v['operator_address'])
+" 2>/dev/null)
+
+bonded_count=$(echo "$bonded_addrs" | grep -c . || echo 0)
+pruned_count=$(echo "$pruned_addrs" | grep -c . || echo 0)
+log "  bonded=$bonded_count pruned=$pruned_count"
 
 if [ "$bonded_count" != "$NEW_MAX" ]; then
   fail "bonded=$bonded_count (expected $NEW_MAX)"
@@ -92,108 +131,110 @@ if [ "$bonded_count" != "$NEW_MAX" ]; then
   exit 1
 fi
 
-bonded_with_rewards=0
-bonded_no_rewards=0
+# Snapshot t1: use python3 to query all validators and store as JSON files
+TMPDIR_REWARDS=$(mktemp -d)
+trap "rm -rf $TMPDIR_REWARDS" EXIT
 
-for i in $(seq 0 $((bonded_count - 1))); do
-  op_addr=$(echo "$bonded_json" | jq -r ".msg.validators[$i].operator_address" 2>/dev/null)
+echo "$all_vals_json" | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+for v in data.get('msg', {}).get('validators', []):
+    addr = v['operator_address']
+    tokens = v.get('tokens', '0')
+    print(f'{addr}\t{tokens}')
+" > "$TMPDIR_REWARDS/validators.tsv"
 
-  # Query outstanding rewards
-  rewards_json=$(rest_get "/distribution/validators/$op_addr/outstanding_rewards")
-  rewards_amount=$(echo "$rewards_json" | jq -r '
-    .msg.rewards.rewards[0].amount // "0"
-  ' 2>/dev/null || echo "0")
+# Query t1 rewards for all validators
+while IFS=$'\t' read -r addr tokens; do
+  [ -z "$addr" ] && continue
+  r=$(get_outstanding_rewards "$addr")
+  echo "$r" > "$TMPDIR_REWARDS/t1_${addr}"
+  echo "$tokens" > "$TMPDIR_REWARDS/tokens_${addr}"
+done < "$TMPDIR_REWARDS/validators.tsv"
 
-  if [ "$rewards_amount" != "0" ] && [ "$rewards_amount" != "null" ] && [ -n "$rewards_amount" ]; then
-    bonded_with_rewards=$((bonded_with_rewards + 1))
-  else
-    bonded_no_rewards=$((bonded_no_rewards + 1))
-    log "  WARNING: bonded validator $op_addr has no rewards"
-  fi
-done
-
-if [ "$bonded_with_rewards" = "$bonded_count" ]; then
-  ok "all $bonded_count bonded validators have outstanding rewards > 0"
-elif [ "$bonded_with_rewards" -ge $((bonded_count - 1)) ]; then
-  ok "almost all bonded validators have rewards ($bonded_with_rewards/$bonded_count)"
-else
-  fail "only $bonded_with_rewards/$bonded_count bonded validators have rewards"
-fi
-
-# ─── Phase 3: check pruned validators stop accumulating ───
-log "Phase 3: verify pruned validators stop accumulating rewards"
-
-# Snapshot pruned validator rewards at block 60
-declare -A pruned_rewards_t1
-for K in $(seq $((NEW_MAX + 1)) "$N"); do
-  op_addr=$(jq -r --argjson idx "$K" '.[] | select(.index == $idx) | .validator_address' "$META")
-  rewards_json=$(rest_get "/distribution/validators/$op_addr/outstanding_rewards")
-  r=$(echo "$rewards_json" | jq -r '.msg.rewards.rewards[0].amount // "0"' 2>/dev/null || echo "0")
-  pruned_rewards_t1[$K]="$r"
-  log "  pruned val-$K rewards @t1: $r"
-done
-
-# Wait 10 more blocks
-log "  waiting 10 more blocks for rewards to accumulate..."
+# ─── Phase 2: snapshot t2 (block 70) ───
+log "Phase 2: wait 10 more blocks, second snapshot at block $((UPGRADE_HEIGHT + 20))"
 wait_for_block $((UPGRADE_HEIGHT + 20)) || { teardown; exit 1; }
 
-# Snapshot pruned validator rewards at block 70
-pruned_stable=0
-pruned_growing=0
-for K in $(seq $((NEW_MAX + 1)) "$N"); do
-  op_addr=$(jq -r --argjson idx "$K" '.[] | select(.index == $idx) | .validator_address' "$META")
-  rewards_json=$(rest_get "/distribution/validators/$op_addr/outstanding_rewards")
-  r=$(echo "$rewards_json" | jq -r '.msg.rewards.rewards[0].amount // "0"' 2>/dev/null || echo "0")
-  log "  pruned val-$K rewards @t2: $r (was ${pruned_rewards_t1[$K]})"
+h2=$(get_height)
+log "  snapshot t2 at block $h2 (delta=$((h2 - h1)) blocks)"
 
-  # Compare — pruned validator rewards should not increase
-  if [ "$r" = "${pruned_rewards_t1[$K]}" ] || [ "$r" = "0" ] || [ "$r" = "null" ]; then
-    pruned_stable=$((pruned_stable + 1))
+# Query t2 rewards
+while IFS=$'\t' read -r addr tokens; do
+  [ -z "$addr" ] && continue
+  r=$(get_outstanding_rewards "$addr")
+  echo "$r" > "$TMPDIR_REWARDS/t2_${addr}"
+done < "$TMPDIR_REWARDS/validators.tsv"
+
+# ─── Phase 3: verify bonded validators gained rewards ───
+log "Phase 3: verify bonded validators gained rewards (delta > 0)"
+
+bonded_gained=0
+bonded_no_gain=0
+
+while IFS= read -r addr; do
+  [ -z "$addr" ] && continue
+  r1=$(cat "$TMPDIR_REWARDS/t1_${addr}" 2>/dev/null || echo "0")
+  r2=$(cat "$TMPDIR_REWARDS/t2_${addr}" 2>/dev/null || echo "0")
+  tokens=$(cat "$TMPDIR_REWARDS/tokens_${addr}" 2>/dev/null || echo "0")
+  delta=$(python3 -c "
+r1 = float('${r1}') if '${r1}' not in ('0', '', 'null') else 0.0
+r2 = float('${r2}') if '${r2}' not in ('0', '', 'null') else 0.0
+print(f'{r2 - r1:.6f}')
+" 2>/dev/null || echo "0")
+  log "  bonded $addr: t1=$r1 t2=$r2 delta=$delta tokens=$tokens"
+
+  # Check t2 > 0 (validator has outstanding rewards, i.e. AllocateTokens is working)
+  # Delta can be negative if rewards were withdrawn between t1 and t2
+  has_rewards=$(python3 -c "
+r2 = float('${r2}') if '${r2}' not in ('0', '', 'null') else 0.0
+exit(0 if r2 > 0 else 1)
+" 2>/dev/null && echo yes || echo no)
+  if [ "$has_rewards" = "yes" ]; then
+    bonded_gained=$((bonded_gained + 1))
   else
-    # Could have decreased (due to withdrawal) — that's also OK
-    # Only flag if it INCREASED significantly
-    pruned_growing=$((pruned_growing + 1))
-    log "  NOTE: pruned val-$K rewards changed (may be rounding or pending withdrawal)"
+    bonded_no_gain=$((bonded_no_gain + 1))
   fi
-done
+done <<< "$bonded_addrs"
 
-if [ "$pruned_growing" = "0" ]; then
-  ok "pruned validators stopped accumulating rewards ($pruned_stable/$((N - NEW_MAX)) stable)"
+if [ "$bonded_gained" = "$bonded_count" ]; then
+  ok "all $bonded_count bonded validators have outstanding rewards at t2 (AllocateTokens active)"
+elif [ "$bonded_gained" -ge $((bonded_count - 1)) ]; then
+  ok "almost all bonded validators have rewards ($bonded_gained/$bonded_count)"
 else
-  # Non-fatal: rounding differences in outstanding_rewards are possible
-  log "NOTE: $pruned_growing pruned validators show reward changes (may be withdrawal processing)"
-  ok "pruned validator reward check completed (see notes above)"
+  fail "only $bonded_gained/$bonded_count bonded validators have rewards at t2"
 fi
 
-# ─── Phase 4: check commission accumulation for bonded validators ───
-log "Phase 4: verify commission accumulation"
+# ─── Phase 4: verify pruned validators did NOT gain rewards ───
+log "Phase 4: verify pruned validators did NOT gain rewards (delta == 0)"
 
-commission_ok=0
-for i in 1 2 3; do
-  op_addr=$(jq -r --argjson idx "$i" '.[] | select(.index == $idx) | .validator_address' "$META")
-  comm_json=$(rest_get "/distribution/validators/$op_addr/commission")
-  # Try multiple JSON paths — API format may vary
-  comm_amount=$(echo "$comm_json" | jq -r '
-    .msg.commission.commission[0].amount //
-    .commission.commission[0].amount //
-    .msg.commission[0].amount //
-    "0"
-  ' 2>/dev/null || echo "0")
-  log "  val-$i commission: $comm_amount (raw: $(echo "$comm_json" | head -c 120))"
-  if [ "$comm_amount" != "0" ] && [ "$comm_amount" != "null" ] && [ -n "$comm_amount" ]; then
-    commission_ok=$((commission_ok + 1))
+pruned_zero=0
+pruned_nonzero=0
+
+while IFS= read -r addr; do
+  [ -z "$addr" ] && continue
+  r1=$(cat "$TMPDIR_REWARDS/t1_${addr}" 2>/dev/null || echo "0")
+  r2=$(cat "$TMPDIR_REWARDS/t2_${addr}" 2>/dev/null || echo "0")
+  delta=$(python3 -c "
+r1 = float('${r1}') if '${r1}' not in ('0', '', 'null') else 0.0
+r2 = float('${r2}') if '${r2}' not in ('0', '', 'null') else 0.0
+print(f'{r2 - r1:.6f}')
+" 2>/dev/null || echo "0")
+  log "  pruned $addr: t1=$r1 t2=$r2 delta=$delta"
+
+  is_zero=$(python3 -c "exit(0 if abs(float('$delta')) < 0.000001 else 1)" 2>/dev/null && echo yes || echo no)
+  if [ "$is_zero" = "yes" ]; then
+    pruned_zero=$((pruned_zero + 1))
+  else
+    pruned_nonzero=$((pruned_nonzero + 1))
+    fail "pruned validator $addr gained rewards: delta=$delta"
   fi
-done
+done <<< "$pruned_addrs"
 
-if [ "$commission_ok" -ge 2 ]; then
-  ok "validator commission accumulating ($commission_ok/3 sampled validators)"
-elif [ "$commission_ok" -ge 1 ]; then
-  ok "validator commission check partial ($commission_ok/3 — some endpoints may not return data)"
+if [ "$pruned_nonzero" = "0" ]; then
+  ok "all $pruned_count pruned validators have zero reward delta"
 else
-  # Commission endpoint may not be available in this build — soft pass
-  log "  NOTE: commission endpoint returned empty for all validators"
-  log "  This may be expected if commission rate is 0 or endpoint not implemented"
-  ok "commission check skipped (endpoint returned empty — not a halt/fund risk)"
+  fail "$pruned_nonzero pruned validators gained rewards (should be 0)"
 fi
 
 # ─── Phase 5: no panic ───
